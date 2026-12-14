@@ -23,6 +23,57 @@ The support agent answers customer questions in text or voice, looks up account 
 
 ## Architecture
 
+```mermaid
+flowchart LR
+    subgraph Browser["Browser (frontend/, React + Vite)"]
+        Chat["Chat page<br/>text + Talk control"]
+        Dash["Ops dashboard<br/>traces, escalation and ticket queues"]
+    end
+
+    subgraph API["FastAPI backend (backend/app/)"]
+        Routes["main.py routes<br/>/api/chat (SSE) · /api/auth/mock-login<br/>/api/voice/session · /api/voice/tool · /api/voice/turn<br/>/api/admin/* · /api/health"]
+        Loop["agent/loop.py<br/>agent loop + events"]
+        Tools["agent/support_tools.py<br/>tool registry + support policy"]
+        Provider["providers/gemini.py<br/>text + function calling"]
+        RAG["rag.py<br/>manual search"]
+        Esc["escalations.py<br/>Redis Streams publisher"]
+    end
+
+    subgraph Google["Google Gemini API"]
+        Agent["Agent model<br/>GEMINI_AGENT_MODEL"]
+        Rewrite["RAG rewrite model<br/>GEMINI_RAG_MODEL"]
+        Embed["gemini-embedding-001"]
+        Live["Gemini Live<br/>GEMINI_LIVE_MODEL"]
+    end
+
+    PG[("PostgreSQL<br/>conversations, messages,<br/>customers, orders, cases, traces")]
+    QD[("Qdrant<br/>manual chunks + vectors")]
+    RD[("Redis Streams<br/>support:escalations<br/>support:tickets")]
+    Manual["manual/support-manual.md"]
+
+    Chat -- "POST /api/chat → SSE events" --> Routes
+    Chat -- "ephemeral token request" --> Routes
+    Chat <==>|"audio over WebSocket<br/>(constrained token)"| Live
+    Chat -- "voice tool calls + transcripts" --> Routes
+    Dash -- "X-Admin-Key" --> Routes
+
+    Routes --> Loop
+    Loop <--> Provider
+    Provider --> Agent
+    Loop --> Tools
+    Tools --> RAG
+    Tools --> Esc
+    Tools -- "account lookups<br/>(signed-in only)" --> PG
+    Routes -- "history + traces" --> PG
+    RAG --> Rewrite
+    RAG --> Embed
+    RAG --> QD
+    Manual -. "chunked + embedded at startup<br/>(keyword fallback offline)" .-> RAG
+    Esc --> RD
+```
+
+Text chat runs the agent loop inside FastAPI and streams steps back over SSE. Voice audio goes directly from the browser to Gemini Live; only the token request, tool calls and finished transcripts go through FastAPI, so every tool still runs server-side with the same session checks as chat.
+
 - `frontend/`: React chat page and support operations dashboard.
 - `backend/app/agent/`: provider-neutral agent loop, events, tool registry and support policy.
 - `backend/app/providers/`: Gemini text/function-calling adapter. Gemini Live voice uses a separate browser WebSocket session, short-lived constrained tokens from FastAPI, and FastAPI-mediated support tools.
